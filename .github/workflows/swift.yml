@@ -3,9 +3,8 @@
 
 name: Swift
 
+# Pushes to master are built by release.yml.
 on:
-  push:
-    branches: [ "master" ]
   pull_request:
     branches: [ "master" ]
 

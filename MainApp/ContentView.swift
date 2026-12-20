@@ -91,7 +91,20 @@ struct ContentView: View {
     private func selectedDisplayHeader(_ display: DisplayInfo) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(display.name).font(.title3.bold())
+                if manager.displays.count > 1 {
+                    // Keyboard and VoiceOver path for switching displays; the canvas is pointer-driven.
+                    Picker("Display", selection: $manager.selectedDisplayID) {
+                        ForEach(manager.displays) { d in
+                            Text(d.name).tag(Optional(d.id))
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    .font(.title3.bold())
+                    .accessibilityLabel("Selected display")
+                } else {
+                    Text(display.name).font(.title3.bold())
+                }
                 Text(display.isMain ? "Main display" : (display.isMirrored ? "Mirrored display" : "Extended display"))
                     .font(.callout).foregroundStyle(.secondary)
             }
@@ -260,6 +273,7 @@ private struct ArrangementCanvas: View {
                             y: canvasCenter.y - contentCenter.y + rect.midY + offset.height
                         )
                         .onTapGesture { manager.selectedDisplayID = display.id }
+                        .accessibilityAction { manager.selectedDisplayID = display.id }
                         .accessibilityLabel("\(display.name)\(display.isMain ? ", main display" : "")")
                         .accessibilityHint(display.isMain
                                           ? "Selects this display. The main display cannot be dragged."
@@ -321,7 +335,7 @@ private struct DisplayTile: View {
 
     var body: some View {
         RoundedRectangle(cornerRadius: 8)
-            .fill(isSelected ? Color.accentColor : Color.secondary.opacity(0.5))
+            .fill(isSelected ? Color.accentColor : Color.secondary.opacity(0.2))
             .overlay(
                 VStack(spacing: 2) {
                     Image(systemName: display.isMain ? "menubar.rectangle" : "display")
@@ -330,7 +344,7 @@ private struct DisplayTile: View {
                         .lineLimit(1)
                         .padding(.horizontal, 4)
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
             )
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.6), lineWidth: isSelected ? 2 : 0))
             .shadow(radius: 2)

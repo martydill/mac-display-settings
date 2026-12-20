@@ -211,12 +211,12 @@ enum PendingDisplayChangeKind {
 
 struct PendingDisplayChange: Identifiable {
     let id = UUID()
-    let displayID: CGDirectDisplayID
     let displayName: String
     let kind: PendingDisplayChangeKind
     var secondsRemaining: Int
 }
 
+@MainActor
 final class DisplayManager: ObservableObject {
     @Published var displays: [DisplayInfo] = []
     @Published var selectedDisplayID: CGDirectDisplayID?
@@ -231,6 +231,9 @@ final class DisplayManager: ObservableObject {
     }
 
     private var revertTimer: Timer?
+    private var identifyWindows: [NSWindow] = []
+    private var identifyEventMonitor: Any?
+    private var identifyDismissWork: DispatchWorkItem?
     private static let revertWindowSeconds = 15
     private static let snapThreshold: CGFloat = 24
 
@@ -300,10 +303,9 @@ final class DisplayManager: ObservableObject {
 
     // Unconfirmed changes are applied .forAppOnly, so macOS itself reverts them to
     // the permanent configuration if this process quits or crashes mid-countdown.
-    private func beginRevertCountdown(displayID: CGDirectDisplayID, displayName: String, kind: PendingDisplayChangeKind) {
+    private func beginRevertCountdown(displayName: String, kind: PendingDisplayChangeKind) {
         revertTimer?.invalidate()
         pendingChange = PendingDisplayChange(
-            displayID: displayID,
             displayName: displayName,
             kind: kind,
             secondsRemaining: Self.revertWindowSeconds
@@ -441,7 +443,7 @@ final class DisplayManager: ObservableObject {
     private func setMode(_ mode: DisplayMode, for display: DisplayInfo, kind: PendingDisplayChangeKind) {
         guard let previous = display.currentMode, previous != mode else { return }
         guard applyMode(mode, for: display) else { return }
-        beginRevertCountdown(displayID: display.id, displayName: display.name, kind: kind)
+        beginRevertCountdown(displayName: display.name, kind: kind)
     }
 
     // MARK: - Arrangement
@@ -608,7 +610,6 @@ final class DisplayManager: ObservableObject {
 
         multiDisplayMode = mode
         beginRevertCountdown(
-            displayID: main.id,
             displayName: "your displays",
             kind: .displayMode
         )
@@ -631,23 +632,48 @@ final class DisplayManager: ObservableObject {
     // MARK: - Identify
 
     func identifyDisplays() {
-        for display in displays {
-            showIdentifyOverlay(for: display)
+        dismissIdentify()
+        identifyWindows = displays.compactMap(makeIdentifyOverlay(for:))
+        guard !identifyWindows.isEmpty else { return }
+        identifyWindows.forEach { $0.orderFrontRegardless() }
+
+        // The overlays cover every screen, so any click lands in this app; key presses
+        // arrive because the app is active after the Identify button was clicked.
+        identifyEventMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]
+        ) { [weak self] _ in
+            self?.dismissIdentify()
+            return nil
         }
+
+        let work = DispatchWorkItem { [weak self] in self?.dismissIdentify() }
+        identifyDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
     }
 
-    private func showIdentifyOverlay(for display: DisplayInfo) {
+    private func dismissIdentify() {
+        identifyDismissWork?.cancel()
+        identifyDismissWork = nil
+        if let monitor = identifyEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            identifyEventMonitor = nil
+        }
+        identifyWindows.forEach { $0.orderOut(nil) }
+        identifyWindows = []
+    }
+
+    private func makeIdentifyOverlay(for display: DisplayInfo) -> NSWindow? {
         guard let screen = NSScreen.screens.first(where: { screen in
             guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
             return number.uint32Value == display.id
-        }) else { return }
+        }) else { return nil }
 
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: screen.frame.size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.setFrame(screen.frame, display: true)
         window.level = .screenSaver
         window.isOpaque = false
         window.backgroundColor = .clear
-        window.ignoresMouseEvents = true
+        window.isReleasedWhenClosed = false
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let bg = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
@@ -668,8 +694,7 @@ final class DisplayManager: ObservableObject {
         ])
 
         window.contentView = bg
-        window.orderFrontRegardless()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { window.orderOut(nil) }
+        return window
     }
 
     private func scheduleReload(after delay: TimeInterval = 0.35) {

@@ -16,7 +16,7 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "100000000000000000000010"
-               BuildableName = "DisplaySettingsApp.app"
+               BuildableName = "Display Settings.app"
                ReferencedContainer = "container:DisplaySettingsApp.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
@@ -45,7 +45,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "100000000000000000000010"
-            BuildableName = "DisplaySettingsApp.app"
+            BuildableName = "Display Settings.app"
             ReferencedContainer = "container:DisplaySettingsApp.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
@@ -61,7 +61,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "100000000000000000000010"
-            BuildableName = "DisplaySettingsApp.app"
+            BuildableName = "Display Settings.app"
             ReferencedContainer = "container:DisplaySettingsApp.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>

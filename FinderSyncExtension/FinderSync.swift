@@ -1,5 +1,8 @@
 import Cocoa
 import FinderSync
+import os
+
+private let log = Logger(subsystem: "com.marty.displaysettingsapp.finderextension", category: "FinderSync")
 
 /// This class is instantiated by Finder itself (out-of-process) once the
 /// extension is enabled in System Settings > General > Login Items &
@@ -31,8 +34,6 @@ class FinderSync: FIFinderSync {
     override func beginObservingDirectory(at url: URL) {}
     override func endObservingDirectory(at url: URL) {}
 
-    override var toolbarItemName: String { "Display Settings" }
-
     override func menu(for menuKind: FIMenuKind) -> NSMenu {
         let menu = NSMenu(title: "")
 
@@ -57,12 +58,12 @@ class FinderSync: FIFinderSync {
         // Using a URL scheme keeps the extension decoupled from the app's
         // exact bundle path and works whether or not the app is running.
         guard let url = URL(string: "displaysettings://open") else {
-            NSLog("Display Settings Finder extension: could not construct app URL")
+            log.error("Could not construct app URL")
             return
         }
         NSWorkspace.shared.open(url, configuration: NSWorkspace.OpenConfiguration()) { app, error in
             if app == nil {
-                NSLog("Display Settings Finder extension: could not open displaysettings://open (\(error?.localizedDescription ?? "unknown error"))")
+                log.error("Could not open displaysettings://open: \(error?.localizedDescription ?? "unknown error", privacy: .public)")
             }
         }
     }

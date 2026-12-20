@@ -37,7 +37,7 @@ jobs:
 
     - name: Package
       run: |
-        APP=build/Build/Products/Release/DisplaySettingsApp.app
+        APP="build/Build/Products/Release/Display Settings.app"
         codesign --verify --deep --strict "$APP"
         ditto -c -k --keepParent "$APP" "DisplaySettingsApp-v${VERSION}.zip"
 
@@ -45,8 +45,14 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        gh release create "v${VERSION}" "DisplaySettingsApp-v${VERSION}.zip" \
-          --target "$GITHUB_SHA" \
-          --title "v${VERSION}" \
-          --generate-notes \
-          --notes "Unsigned build: macOS will block it on first launch. Right-click the app and choose Open, or run: xattr -dr com.apple.quarantine DisplaySettingsApp.app"
+        ZIP="DisplaySettingsApp-v${VERSION}.zip"
+        # Re-running a job reuses its run number, so update the existing release instead of failing.
+        if gh release view "v${VERSION}" >/dev/null 2>&1; then
+          gh release upload "v${VERSION}" "$ZIP" --clobber
+        else
+          gh release create "v${VERSION}" "$ZIP" \
+            --target "$GITHUB_SHA" \
+            --title "v${VERSION}" \
+            --generate-notes \
+            --notes "Unsigned build: macOS will block it on first launch. Right-click the app and choose Open, or run: xattr -dr com.apple.quarantine \"Display Settings.app\""
+        fi
