@@ -8,6 +8,8 @@ import FinderSync
 /// background (or an item inside it).
 class FinderSync: FIFinderSync {
 
+    private var desktopPath: String?
+
     override init() {
         super.init()
         // In a sandboxed extension, FileManager's .desktopDirectory points inside
@@ -18,7 +20,10 @@ class FinderSync: FIFinderSync {
         }
         let desktop = URL(fileURLWithPath: String(cString: home), isDirectory: true)
             .appendingPathComponent("Desktop", isDirectory: true)
-        FIFinderSyncController.default().directoryURLs = [desktop]
+        desktopPath = desktop.standardizedFileURL.path
+        // Finder only asks extensions about the desktop background when they watch
+        // an ancestor of ~/Desktop, so watch the whole disk and filter in menu(for:).
+        FIFinderSyncController.default().directoryURLs = [URL(fileURLWithPath: "/", isDirectory: true)]
     }
 
     // We don't need any badge icons — this extension exists purely to
@@ -36,7 +41,9 @@ class FinderSync: FIFinderSync {
         // .contextualMenuForItems would fire for right-clicking a file/icon;
         // we skip that so the item only shows on background clicks, like
         // Windows' "Display settings" entry.
-        guard menuKind == .contextualMenuForContainer else { return menu }
+        guard menuKind == .contextualMenuForContainer,
+              let target = FIFinderSyncController.default().targetedURL(),
+              target.standardizedFileURL.path == desktopPath else { return menu }
 
         let item = NSMenuItem(title: "Display Settings", action: #selector(openDisplaySettings(_:)), keyEquivalent: "")
         item.image = NSImage(systemSymbolName: "display", accessibilityDescription: nil)
