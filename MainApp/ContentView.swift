@@ -73,11 +73,11 @@ struct ContentView: View {
                 Button("Detect") { manager.reload() }
                     .disabled(manager.hasPendingChange)
             }
-            Text(manager.hasPendingChange
-                 ? "Finish or revert the pending display change before rearranging displays."
-                 : "Select a display below to change its settings. Drag displays to match their physical arrangement. The main display stays at the origin; make another display main first if you want to move it.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+            if manager.hasPendingChange {
+                Text("Finish or revert the pending display change before rearranging displays.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
 
             ArrangementCanvas()
                 .environmentObject(manager)
@@ -269,7 +269,7 @@ private struct ArrangementCanvas: View {
                             DragGesture()
                                 .onChanged { value in
                                     guard isDraggable else { return }
-                                    dragOffsets[display.id] = value.translation
+                                    dragOffsets[display.id] = snappedOffset(for: display, translation: value.translation, scale: scale)
                                 }
                                 .onEnded { value in
                                     guard isDraggable else { return }
@@ -277,14 +277,30 @@ private struct ArrangementCanvas: View {
                                         x: display.frame.origin.x + value.translation.width / scale,
                                         y: display.frame.origin.y + value.translation.height / scale
                                     )
-                                    dragOffsets[display.id] = .zero
-                                    manager.moveDisplay(display, to: newOrigin)
+                                    dragOffsets[display.id] = snappedOffset(for: display, translation: value.translation, scale: scale)
+                                    // On success, hold the tile in place until the reload delivers the new frame.
+                                    if !manager.moveDisplay(display, to: newOrigin) {
+                                        dragOffsets[display.id] = nil
+                                    }
                                 }
                         )
                 }
             }
         }
         .padding(20)
+        .onReceive(manager.$displays) { _ in dragOffsets = [:] }
+    }
+
+    private func snappedOffset(for display: DisplayInfo, translation: CGSize, scale: CGFloat) -> CGSize {
+        let proposed = CGPoint(
+            x: display.frame.origin.x + translation.width / scale,
+            y: display.frame.origin.y + translation.height / scale
+        )
+        let snapped = manager.snappedOrigin(for: display, proposedOrigin: proposed)
+        return CGSize(
+            width: (snapped.x - display.frame.origin.x) * scale,
+            height: (snapped.y - display.frame.origin.y) * scale
+        )
     }
 
     private func unionFrame() -> CGRect {

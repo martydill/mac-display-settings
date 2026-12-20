@@ -2,6 +2,7 @@ import Foundation
 import CoreGraphics
 import AppKit
 import Combine
+import IOKit.graphics
 
 struct DisplayMode: Identifiable, Hashable {
     let raw: CGDisplayMode
@@ -89,8 +90,12 @@ final class DisplayInfo: Identifiable, ObservableObject, Equatable {
     var refreshRateOptions: [DisplayRefreshRateOption] {
         guard let current = currentMode else { return [] }
         var seen = Set<String>()
+        // Match pixel size too, so changing the rate never swaps HiDPI for a same-point-size low-res mode.
         return availableModes
-            .filter { $0.pointWidth == current.pointWidth && $0.pointHeight == current.pointHeight }
+            .filter {
+                $0.pointWidth == current.pointWidth && $0.pointHeight == current.pointHeight
+                    && $0.pixelWidth == current.pixelWidth && $0.pixelHeight == current.pixelHeight
+            }
             .sorted { $0.refreshRate > $1.refreshRate }
             .compactMap { mode in
                 let id = String(format: "%.3f", mode.refreshRate)
@@ -190,18 +195,6 @@ final class DisplayInfo: Identifiable, ObservableObject, Equatable {
     }
 }
 
-struct DisplayStateSnapshot {
-    struct DisplayState {
-        let id: CGDirectDisplayID
-        let origin: CGPoint
-        let mode: DisplayMode?
-        let isMain: Bool
-    }
-
-    let displays: [DisplayState]
-    let mirroredIDs: Set<CGDirectDisplayID>
-}
-
 enum PendingDisplayChangeKind {
     case resolution
     case refreshRate
@@ -221,7 +214,6 @@ struct PendingDisplayChange: Identifiable {
     let displayID: CGDirectDisplayID
     let displayName: String
     let kind: PendingDisplayChangeKind
-    let snapshot: DisplayStateSnapshot
     var secondsRemaining: Int
 }
 
@@ -306,26 +298,18 @@ final class DisplayManager: ObservableObject {
 
     // MARK: - Transaction / safety
 
-    private func captureSnapshot() -> DisplayStateSnapshot {
-        DisplayStateSnapshot(
-            displays: displays.map {
-                .init(id: $0.id, origin: $0.frame.origin, mode: $0.currentMode, isMain: $0.isMain)
-            },
-            mirroredIDs: Set(displays.filter { $0.isMirrored }.map(\.id))
-        )
-    }
-
-    private func beginRevertCountdown(displayID: CGDirectDisplayID, displayName: String, kind: PendingDisplayChangeKind, snapshot: DisplayStateSnapshot) {
+    // Unconfirmed changes are applied .forAppOnly, so macOS itself reverts them to
+    // the permanent configuration if this process quits or crashes mid-countdown.
+    private func beginRevertCountdown(displayID: CGDirectDisplayID, displayName: String, kind: PendingDisplayChangeKind) {
         revertTimer?.invalidate()
         pendingChange = PendingDisplayChange(
             displayID: displayID,
             displayName: displayName,
             kind: kind,
-            snapshot: snapshot,
             secondsRemaining: Self.revertWindowSeconds
         )
 
-        revertTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             guard var change = self.pendingChange else { timer.invalidate(); return }
             change.secondsRemaining -= 1
@@ -336,36 +320,64 @@ final class DisplayManager: ObservableObject {
                 self.pendingChange = change
             }
         }
+        // .common keeps the countdown running while menus are tracking.
+        RunLoop.main.add(timer, forMode: .common)
+        revertTimer = timer
     }
 
     func confirmPendingChange() {
         revertTimer?.invalidate()
         revertTimer = nil
+        guard pendingChange != nil else { return }
         pendingChange = nil
+        if !persistCurrentConfiguration() {
+            lastError = "The display change could not be saved. It will be undone when Display Settings quits."
+        }
         reload()
     }
 
     func revertPendingChange() {
         revertTimer?.invalidate()
         revertTimer = nil
-        guard let change = pendingChange else { return }
+        guard pendingChange != nil else { return }
         pendingChange = nil
-        if !restoreSnapshot(change.snapshot) {
-            lastError = "The previous display configuration could not be fully restored."
+        CGRestorePermanentDisplayConfiguration()
+        scheduleReload(after: 0.7)
+    }
+
+    private func persistCurrentConfiguration() -> Bool {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success else { return false }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return false }
+
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
+
+        var success = true
+        for id in ids.prefix(Int(count)) {
+            let master = CGDisplayMirrorsDisplay(id)
+            guard CGDisplayIsActive(id) != 0 || master != kCGNullDirectDisplay else { continue }
+            if CGConfigureDisplayMirrorOfDisplay(config, id, master) != .success { success = false }
+            guard master == kCGNullDirectDisplay else { continue }
+            if let mode = CGDisplayCopyDisplayMode(id),
+               CGConfigureDisplayWithDisplayMode(config, id, mode, nil) != .success {
+                success = false
+            }
+            let origin = CGDisplayBounds(id).origin
+            if CGConfigureDisplayOrigin(config, id, Int32(origin.x), Int32(origin.y)) != .success {
+                success = false
+            }
         }
-        reload()
+
+        guard success else {
+            CGCancelDisplayConfiguration(config)
+            return false
+        }
+        return CGCompleteDisplayConfiguration(config, .permanently) == .success
     }
 
     // MARK: - Resolution
-
-    func setMode(_ mode: DisplayMode, for display: DisplayInfo) {
-        guard pendingChange == nil else { return }
-        guard !display.isMirrored || display.isMain else {
-            lastError = "While displays are mirrored, resolution is controlled by the main display."
-            return
-        }
-        setMode(mode, for: display, kind: .resolution)
-    }
 
     @discardableResult
     private func applyMode(_ mode: DisplayMode, for display: DisplayInfo) -> Bool {
@@ -383,9 +395,8 @@ final class DisplayManager: ObservableObject {
             return false
         }
 
-        let completeErr = CGCompleteDisplayConfiguration(config, .permanently)
+        let completeErr = CGCompleteDisplayConfiguration(config, .forAppOnly)
         guard completeErr == .success else {
-            CGCancelDisplayConfiguration(config)
             lastError = "Failed to apply the resolution change to \(display.name)."
             return false
         }
@@ -403,7 +414,8 @@ final class DisplayManager: ObservableObject {
             return
         }
 
-        let candidates = option.modes
+        let hiDPIModes = option.modes.filter(\.isHiDPI)
+        let candidates = hiDPIModes.isEmpty ? option.modes : hiDPIModes
         guard !candidates.isEmpty else { return }
         let currentRate = display.currentMode?.refreshRate ?? 0
         let selected = candidates.min { lhs, rhs in
@@ -428,9 +440,8 @@ final class DisplayManager: ObservableObject {
 
     private func setMode(_ mode: DisplayMode, for display: DisplayInfo, kind: PendingDisplayChangeKind) {
         guard let previous = display.currentMode, previous != mode else { return }
-        let snapshot = captureSnapshot()
         guard applyMode(mode, for: display) else { return }
-        beginRevertCountdown(displayID: display.id, displayName: display.name, kind: kind, snapshot: snapshot)
+        beginRevertCountdown(displayID: display.id, displayName: display.name, kind: kind)
     }
 
     // MARK: - Arrangement
@@ -496,37 +507,38 @@ final class DisplayManager: ObservableObject {
         return result
     }
 
-    func moveDisplay(_ display: DisplayInfo, to newOrigin: CGPoint) {
-        guard pendingChange == nil else { return }
+    @discardableResult
+    func moveDisplay(_ display: DisplayInfo, to newOrigin: CGPoint) -> Bool {
+        guard pendingChange == nil else { return false }
         // The main display must remain at (0,0). Let the explicit "Make this
         // my main display" operation change the primary display instead of
         // pretending a dragged main tile can be moved independently.
         guard !display.isMain else {
             lastError = "The main display stays at (0,0). Select another display and make it the main display first."
-            return
+            return false
         }
 
         let snapped = snappedOrigin(for: display, proposedOrigin: newOrigin)
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else {
             lastError = "Could not begin display configuration."
-            return
+            return false
         }
 
         let err = CGConfigureDisplayOrigin(config, display.id, Int32(snapped.x.rounded()), Int32(snapped.y.rounded()))
         guard err == .success else {
             CGCancelDisplayConfiguration(config)
             lastError = "Could not move \(display.name)."
-            return
+            return false
         }
 
         let completeErr = CGCompleteDisplayConfiguration(config, .permanently)
         guard completeErr == .success else {
-            CGCancelDisplayConfiguration(config)
             lastError = "Could not apply the new display arrangement."
-            return
+            return false
         }
         scheduleReload()
+        return true
     }
 
     func makeMain(_ display: DisplayInfo) {
@@ -553,7 +565,6 @@ final class DisplayManager: ObservableObject {
 
         let completeErr = CGCompleteDisplayConfiguration(config, .permanently)
         guard completeErr == .success else {
-            CGCancelDisplayConfiguration(config)
             lastError = "Could not apply the new main display."
             return
         }
@@ -568,7 +579,6 @@ final class DisplayManager: ObservableObject {
         guard mode != multiDisplayMode else { return }
         guard let main = displays.first(where: { $0.isMain }) ?? displays.first else { return }
 
-        let snapshot = captureSnapshot()
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else {
             lastError = "Could not begin display configuration."
@@ -590,9 +600,8 @@ final class DisplayManager: ObservableObject {
             }
         }
 
-        let completeErr = CGCompleteDisplayConfiguration(config, .permanently)
+        let completeErr = CGCompleteDisplayConfiguration(config, .forAppOnly)
         guard completeErr == .success else {
-            CGCancelDisplayConfiguration(config)
             lastError = "Could not apply the multiple-display mode."
             return
         }
@@ -601,69 +610,18 @@ final class DisplayManager: ObservableObject {
         beginRevertCountdown(
             displayID: main.id,
             displayName: "your displays",
-            kind: .displayMode,
-            snapshot: snapshot
+            kind: .displayMode
         )
         scheduleReload()
-    }
-
-    // MARK: - Snapshot restore
-
-    @discardableResult
-    private func restoreSnapshot(_ snapshot: DisplayStateSnapshot) -> Bool {
-        var success = true
-
-        var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let config else {
-            return false
-        }
-
-        for state in snapshot.displays {
-            guard CGDisplayIsActive(state.id) != 0 else { continue }
-            if let mode = state.mode, CGConfigureDisplayWithDisplayMode(config, state.id, mode.raw, nil) != .success {
-                success = false
-            }
-            if CGConfigureDisplayOrigin(config, state.id, Int32(state.origin.x.rounded()), Int32(state.origin.y.rounded())) != .success {
-                success = false
-            }
-        }
-
-        guard let mainID = snapshot.displays.first(where: { $0.isMain })?.id else {
-            CGCancelDisplayConfiguration(config)
-            return false
-        }
-
-        for state in snapshot.displays where state.id != mainID && CGDisplayIsActive(state.id) != 0 {
-            let mirrorID: CGDirectDisplayID = snapshot.mirroredIDs.contains(state.id) ? mainID : kCGNullDirectDisplay
-            if CGConfigureDisplayMirrorOfDisplay(config, state.id, mirrorID) != .success {
-                success = false
-            }
-        }
-
-        if CGCompleteDisplayConfiguration(config, .permanently) != .success {
-            success = false
-        }
-
-        scheduleReload(after: 0.7)
-        return success
     }
 
     // MARK: - Display information
 
     func recommendedResolution(for display: DisplayInfo) -> DisplayResolutionOption? {
-        guard let screen = NSScreen.screens.first(where: { screen in
-            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
-            return number.uint32Value == display.id
-        }) else {
-            return nil
+        let defaultFlag = UInt32(kDisplayModeDefaultFlag)
+        return display.resolutionOptions.first { option in
+            option.modes.contains { $0.raw.ioFlags & defaultFlag != 0 }
         }
-
-        // macOS does not expose a public "recommended resolution" flag.
-        // Use the display's current logical screen size as the closest public-API
-        // representation of the system-selected/default mode.
-        let width = Int(screen.frame.width.rounded())
-        let height = Int(screen.frame.height.rounded())
-        return display.resolutionOptions.first { $0.pointWidth == width && $0.pointHeight == height }
     }
 
     var displayModeSummary: String {

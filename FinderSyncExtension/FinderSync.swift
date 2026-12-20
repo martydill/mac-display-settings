@@ -10,12 +10,14 @@ class FinderSync: FIFinderSync {
 
     override init() {
         super.init()
-        guard let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first else {
-            // Extremely unlikely, but a force-unwrap here would crash the
-            // Finder extension host process rather than just this app.
-            assertionFailure("Could not resolve the user's Desktop directory")
+        // In a sandboxed extension, FileManager's .desktopDirectory points inside
+        // the container, so resolve the real home directory from the user database.
+        guard let pw = getpwuid(getuid()), let home = pw.pointee.pw_dir else {
+            assertionFailure("Could not resolve the user's home directory")
             return
         }
+        let desktop = URL(fileURLWithPath: String(cString: home), isDirectory: true)
+            .appendingPathComponent("Desktop", isDirectory: true)
         FIFinderSyncController.default().directoryURLs = [desktop]
     }
 

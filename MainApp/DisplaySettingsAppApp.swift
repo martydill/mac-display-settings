@@ -22,14 +22,6 @@ struct DisplaySettingsAppApp: App {
                         showOnboarding = false
                     }
                 }
-                .onAppear {
-                    // The revert-safety countdown (see DisplayManager) lives
-                    // in this process as a Timer. If the app quits while a
-                    // change is still unconfirmed, the timer dies with it
-                    // and the change silently never reverts. AppDelegate
-                    // needs this reference so it can revert on the way out.
-                    appDelegate.displayManager = displayManager
-                }
         }
         .windowResizability(.contentSize)
         .commands {
@@ -49,22 +41,17 @@ struct DisplaySettingsAppApp: App {
         // displaysettings://open  -> just bring to front (default behavior)
         // displaysettings://open?display=<id> -> could preselect a display later
         NSApp.activate(ignoringOtherApps: true)
-        if let window = NSApp.windows.first {
-            window.makeKeyAndOrderFront(nil)
-        }
+        NSApp.windows.first(where: \.canBecomeKey)?.makeKeyAndOrderFront(nil)
     }
 }
 
 /// Handles being launched/activated by the Finder Sync extension and
 /// makes sure only one window is ever shown (utility-app behavior).
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    weak var displayManager: DisplayManager?
-
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
-            for window in sender.windows {
-                window.makeKeyAndOrderFront(nil)
-            }
+            // AppKit keeps private helper windows (e.g. glass effect windows) that can't become key.
+            sender.windows.first(where: \.canBecomeKey)?.makeKeyAndOrderFront(nil)
         }
         return true
     }
@@ -78,17 +65,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // windowless app lingering in the Dock.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
-    }
-
-    // Safety net: never let the process disappear while a resolution or
-    // on a display setting they never actually agreed to keep, with
-    // nothing left running to revert it. Reverting on quit (rather than
-    // blocking quit) matches the spirit of "unconfirmed = don't keep it."
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let manager = displayManager, manager.pendingChange != nil else {
-            return .terminateNow
-        }
-        manager.revertPendingChange()
-        return .terminateNow
     }
 }
