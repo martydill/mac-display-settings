@@ -16,7 +16,10 @@ jobs:
     runs-on: macos-latest
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+    - name: Unit tests
+      run: swift test
 
     - name: Compute version
       run: |
@@ -54,5 +57,5 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "v${VERSION}" \
             --generate-notes \
-            --notes "Unsigned build: macOS will block it on first launch. Right-click the app and choose Open, or run: xattr -dr com.apple.quarantine \"Display Settings.app\""
+            --notes "This build is ad-hoc signed, not notarized. See the README's Install section to open it and to turn on the Desktop menu."
         fi
