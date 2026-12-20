@@ -23,7 +23,7 @@ class FinderSync: FIFinderSync {
         }
         let desktop = URL(fileURLWithPath: String(cString: home), isDirectory: true)
             .appendingPathComponent("Desktop", isDirectory: true)
-        desktopPath = desktop.standardizedFileURL.path
+        desktopPath = desktop.resolvingSymlinksInPath().path
         // Finder only asks extensions about the desktop background when they watch
         // an ancestor of ~/Desktop, so watch the whole disk and filter in menu(for:).
         FIFinderSyncController.default().directoryURLs = [URL(fileURLWithPath: "/", isDirectory: true)]
@@ -44,7 +44,8 @@ class FinderSync: FIFinderSync {
         // Windows' "Display settings" entry.
         guard menuKind == .contextualMenuForContainer,
               let target = FIFinderSyncController.default().targetedURL(),
-              target.standardizedFileURL.path == desktopPath else { return menu }
+              // Resolve symlinks on both sides, in case ~/Desktop is a link to another folder.
+              target.resolvingSymlinksInPath().path == desktopPath else { return menu }
 
         let item = NSMenuItem(title: "Display Settings", action: #selector(openDisplaySettings(_:)), keyEquivalent: "")
         item.image = NSImage(systemSymbolName: "display", accessibilityDescription: nil)

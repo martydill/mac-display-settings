@@ -73,7 +73,7 @@ struct ContentView: View {
                 Button("Detect") { manager.reload() }
                     .disabled(manager.hasPendingChange)
             }
-            if manager.hasPendingChange {
+            if !manager.canRearrange {
                 Text("Finish or revert the pending display change before rearranging displays.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -84,7 +84,7 @@ struct ContentView: View {
                 .frame(height: 260)
                 .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .underPageBackgroundColor)))
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.25)))
-                .opacity(manager.hasPendingChange ? 0.6 : 1)
+                .opacity(manager.canRearrange ? 1 : 0.6)
         }
     }
 
@@ -109,7 +109,7 @@ struct ContentView: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
-            if !display.isMain {
+            if !display.isMain && !display.isMirrored {
                 Button("Make this my main display") { manager.makeMain(display) }
                     .disabled(manager.hasPendingChange)
             }
@@ -135,7 +135,7 @@ struct ContentView: View {
 
     private func scaleLabel(_ option: DisplayResolutionOption, for display: DisplayInfo) -> String {
         var label = option.label
-        if let recommended = manager.recommendedResolution(for: display), recommended.id == option.id {
+        if display.recommendedResolution?.id == option.id {
             label += "  — Recommended"
         }
         return label
@@ -194,7 +194,7 @@ struct ContentView: View {
             .labelsHidden()
             .frame(maxWidth: 300, alignment: .leading)
             .accessibilityLabel("Display mode")
-            .disabled(manager.hasPendingChange || manager.displays.count < 2)
+            .disabled(!manager.canChangeMultiDisplayMode)
         }
     }
 
@@ -229,7 +229,7 @@ private struct RevertConfirmationBar: View {
 
     var body: some View {
         HStack(spacing: 16) {
-            Text("Keep \(change.kind.description) on \(change.displayName)? Reverting in \(change.secondsRemaining)s.")
+            Text("\(change.prompt) Reverting in \(change.secondsRemaining)s.")
                 .font(.callout)
             Button("Revert") { manager.revertPendingChange() }
                 .accessibilityHint("Undoes the change immediately")
@@ -264,7 +264,7 @@ private struct ArrangementCanvas: View {
                         height: display.frame.height * scale
                     )
                     let offset = dragOffsets[display.id] ?? .zero
-                    let isDraggable = !display.isMain && !manager.hasPendingChange
+                    let isDraggable = !display.isMain && !display.isMirrored && manager.canRearrange
 
                     DisplayTile(display: display, isSelected: display.id == manager.selectedDisplayID)
                         .frame(width: max(rect.width, 60), height: max(rect.height, 40))
@@ -275,9 +275,7 @@ private struct ArrangementCanvas: View {
                         .onTapGesture { manager.selectedDisplayID = display.id }
                         .accessibilityAction { manager.selectedDisplayID = display.id }
                         .accessibilityLabel("\(display.name)\(display.isMain ? ", main display" : "")")
-                        .accessibilityHint(display.isMain
-                                          ? "Selects this display. The main display cannot be dragged."
-                                          : "Selects this display. Drag to reposition it.")
+                        .accessibilityHint(accessibilityHint(for: display))
                         .accessibilityAddTraits(display.id == manager.selectedDisplayID ? [.isButton, .isSelected] : .isButton)
                         .gesture(
                             DragGesture()
@@ -305,6 +303,12 @@ private struct ArrangementCanvas: View {
         .onReceive(manager.$displays) { _ in dragOffsets = [:] }
     }
 
+    private func accessibilityHint(for display: DisplayInfo) -> String {
+        if display.isMain { return "Selects this display. The main display cannot be dragged." }
+        if display.isMirrored { return "Selects this display. Mirrored displays cannot be dragged." }
+        return "Selects this display. Drag to reposition it."
+    }
+
     private func snappedOffset(for display: DisplayInfo, translation: CGSize, scale: CGFloat) -> CGSize {
         let proposed = CGPoint(
             x: display.frame.origin.x + translation.width / scale,
@@ -330,7 +334,7 @@ private struct ArrangementCanvas: View {
 }
 
 private struct DisplayTile: View {
-    @ObservedObject var display: DisplayInfo
+    let display: DisplayInfo
     let isSelected: Bool
 
     var body: some View {
