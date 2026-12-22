@@ -66,6 +66,40 @@ final class DisplayArrangementTests: XCTestCase {
         assertAttached(result, to: others)
     }
 
+    func testSettlesInCornerBetweenTwoDisplays() {
+        // Above main there is room to the left of the raised right-hand display, but only by sliding left.
+        let raised = CGRect(x: 1920, y: -400, width: 2560, height: 1440)
+        XCTAssertEqual(snap(CGPoint(x: 566, y: -368), others: [main, raised]), CGPoint(x: 480, y: -900))
+    }
+
+    func testStaysNearTheDropAcrossManyDrops() {
+        // Any free origin flush with a display is a possible answer; none may be much nearer than the one chosen.
+        let raised = CGRect(x: 1920, y: -400, width: 2560, height: 1440)
+        let others = [main, raised]
+        var flush: [CGPoint] = []
+        for other in others {
+            for y in stride(from: other.minY - size.height + 1, to: other.maxY, by: 1) {
+                flush += [CGPoint(x: other.minX - size.width, y: y), CGPoint(x: other.maxX, y: y)]
+            }
+            for x in stride(from: other.minX - size.width + 1, to: other.maxX, by: 1) {
+                flush += [CGPoint(x: x, y: other.minY - size.height), CGPoint(x: x, y: other.maxY)]
+            }
+        }
+        flush = flush.filter { origin in
+            !others.contains { DisplayArrangement.overlaps(CGRect(origin: origin, size: size), $0) }
+        }
+        for x in stride(from: CGFloat(-2000), through: 4500, by: 650) {
+            for y in stride(from: CGFloat(-2000), through: 2000, by: 410) {
+                let drop = CGPoint(x: x, y: y)
+                guard let result = snap(drop, others: others) else { return XCTFail("No origin for \(drop)") }
+                let nearest = flush.map { hypot($0.x - x, $0.y - y) }.min() ?? 0
+                XCTAssertLessThanOrEqual(
+                    hypot(result.x - x, result.y - y), nearest + DisplayArrangement.alignmentThreshold, "\(drop)"
+                )
+            }
+        }
+    }
+
     func testResultAlwaysValidAcrossManyDrops() {
         let above = CGRect(x: 300, y: -1080, width: 1920, height: 1080)
         let others = [main, above]

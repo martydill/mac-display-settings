@@ -9,7 +9,9 @@ struct DisplayInfo: Identifiable {
     let name: String
     let frame: CGRect
     let isMain: Bool
+    /// True when this display shows another display's picture. False for the display being mirrored.
     let isMirrored: Bool
+    let nativePixelSize: (width: Int, height: Int)?
     let currentMode: DisplayMode?
     let availableModes: [DisplayMode]
     let resolutionOptions: [DisplayResolutionOption]
@@ -22,14 +24,16 @@ struct DisplayInfo: Identifiable {
         self.name = DisplayInfo.displayName(for: id)
         self.frame = CGDisplayBounds(id)
         self.isMain = CGDisplayIsMain(id) != 0
-        self.isMirrored = CGDisplayIsInMirrorSet(id) != 0
+        self.isMirrored = CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay
 
         let options: [String: Any] = [kCGDisplayShowDuplicateLowResolutionModes as String: true]
         let rawModes = CGDisplayCopyAllDisplayModes(id, options as CFDictionary) as? [CGDisplayMode] ?? []
+        let allModes = rawModes.map(DisplayMode.init(raw:))
         let current = CGDisplayCopyDisplayMode(id).map(DisplayMode.init(raw:))
-        let modes = DisplayModeCatalog.usableModes(rawModes.map(DisplayMode.init(raw:)))
+        let modes = DisplayModeCatalog.usableModes(allModes)
         let resolutions = DisplayModeCatalog.resolutionOptions(for: modes)
 
+        self.nativePixelSize = DisplayModeCatalog.nativePixelSize(in: allModes)
         self.currentMode = current
         self.availableModes = modes
         self.resolutionOptions = resolutions
@@ -39,7 +43,9 @@ struct DisplayInfo: Identifiable {
     }
 
     var physicalResolutionLabel: String {
-        "\(CGDisplayPixelsWide(id)) × \(CGDisplayPixelsHigh(id)) pixels"
+        // Not CGDisplayPixelsWide/High: in a scaled mode those return the effective size.
+        guard let nativePixelSize else { return "Unknown" }
+        return "\(nativePixelSize.width) × \(nativePixelSize.height) pixels"
     }
 
     var effectiveResolutionLabel: String {
@@ -129,7 +135,8 @@ private func displayReconfigured(
 final class DisplayManager: ObservableObject {
     @Published private(set) var displays: [DisplayInfo] = []
     @Published var selectedDisplayID: CGDirectDisplayID?
-    @Published private(set) var multiDisplayMode: MultiDisplayMode = .extend
+    /// Nil when only some of the displays are mirrored.
+    @Published private(set) var multiDisplayMode: MultiDisplayMode? = .extend
     /// Connected displays, including mirrored ones that CoreGraphics does not list as active.
     @Published private(set) var onlineDisplayCount = 0
     @Published var lastError: String?
@@ -143,6 +150,7 @@ final class DisplayManager: ObservableObject {
 
     private var countdownTask: Task<Void, Never>?
     private var reloadTask: Task<Void, Never>?
+    private var screenChanges: AnyCancellable?
     private var identifyWindows: [NSWindow] = []
     private var identifyEventMonitor: Any?
     private var identifyDismissWork: DispatchWorkItem?
@@ -151,6 +159,10 @@ final class DisplayManager: ObservableObject {
     init() {
         reload()
         CGDisplayRegisterReconfigurationCallback(displayReconfigured, Unmanaged.passUnretained(self).toOpaque())
+        // AppKit can update NSScreen, the source of display names, after CoreGraphics reports a change.
+        screenChanges = NotificationCenter.default
+            .publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .sink { [weak self] _ in self?.displaysDidChange() }
     }
 
     deinit {
@@ -191,10 +203,18 @@ final class DisplayManager: ObservableObject {
         // the mode from every connected display, not just the active ones.
         let onlineIDs = Self.displayIDs(online: true) ?? ids
         onlineDisplayCount = onlineIDs.count
-        multiDisplayMode = onlineIDs.contains { CGDisplayIsInMirrorSet($0) != 0 } ? .mirror : .extend
+        multiDisplayMode = Self.multiDisplayMode(of: onlineIDs)
     }
 
-    /// Called from the CoreGraphics reconfiguration callback, once per changed display.
+    private static func multiDisplayMode(of onlineIDs: [CGDirectDisplayID]) -> MultiDisplayMode? {
+        let mirroring = onlineIDs.filter { CGDisplayMirrorsDisplay($0) != kCGNullDirectDisplay }
+        guard !mirroring.isEmpty else { return .extend }
+        // Displays that are asleep or otherwise inactive take no part in either mode.
+        let independent = onlineIDs.filter { !mirroring.contains($0) && CGDisplayIsActive($0) != 0 }
+        return independent.count <= 1 ? .mirror : nil
+    }
+
+    /// Called when CoreGraphics or AppKit reports a display change, often several times per change.
     func displaysDidChange() {
         scheduleReload(after: 0.1)
     }
@@ -305,8 +325,8 @@ final class DisplayManager: ObservableObject {
 
     func setResolution(_ option: DisplayResolutionOption, for display: DisplayInfo) {
         guard pendingChange == nil else { return }
-        guard !display.isMirrored || display.isMain else {
-            lastError = "While displays are mirrored, resolution is controlled by the main display."
+        guard !display.isMirrored else {
+            lastError = "A mirrored display's resolution is controlled by the display it mirrors."
             return
         }
         let currentRate = display.currentMode?.refreshRate ?? 0
@@ -316,8 +336,8 @@ final class DisplayManager: ObservableObject {
 
     func setRefreshRate(_ option: DisplayRefreshRateOption, for display: DisplayInfo) {
         guard pendingChange == nil else { return }
-        guard !display.isMirrored || display.isMain else {
-            lastError = "While displays are mirrored, refresh rate is controlled by the main display."
+        guard !display.isMirrored else {
+            lastError = "A mirrored display's refresh rate is controlled by the display it mirrors."
             return
         }
         guard let current = display.currentMode else { return }
@@ -352,8 +372,20 @@ final class DisplayManager: ObservableObject {
 
     // MARK: - Arrangement
 
+    /// Moving a display can take it out of its mirror set, so restate every mirror
+    /// relationship in the same transaction that sets the origins.
+    private func keepMirroring(in config: CGDisplayConfigRef) -> Bool {
+        for id in Self.displayIDs(online: true) ?? [] {
+            let source = CGDisplayMirrorsDisplay(id)
+            guard source != kCGNullDirectDisplay else { continue }
+            guard CGConfigureDisplayMirrorOfDisplay(config, id, source) == .success else { return false }
+        }
+        return true
+    }
+
     func snappedOrigin(for display: DisplayInfo, proposedOrigin: CGPoint) -> CGPoint {
-        let others = displays.filter { $0.id != display.id }.map(\.frame)
+        // A mirroring display shares its source's frame, so only the source counts.
+        let others = displays.filter { $0.id != display.id && !$0.isMirrored }.map(\.frame)
         // With nowhere valid to go, the display stays where it is.
         return DisplayArrangement.snappedOrigin(size: display.frame.size, proposed: proposedOrigin, others: others)
             ?? display.frame.origin
@@ -384,7 +416,7 @@ final class DisplayManager: ObservableObject {
         }
 
         let err = CGConfigureDisplayOrigin(config, display.id, Int32(snapped.x.rounded()), Int32(snapped.y.rounded()))
-        guard err == .success else {
+        guard err == .success, keepMirroring(in: config) else {
             CGCancelDisplayConfiguration(config)
             lastError = "Could not move \(display.name)."
             return false
@@ -411,7 +443,7 @@ final class DisplayManager: ObservableObject {
             return
         }
 
-        for d in displays {
+        for d in displays where !d.isMirrored {
             let newOrigin = CGPoint(x: d.frame.origin.x + delta.x, y: d.frame.origin.y + delta.y)
             let err = CGConfigureDisplayOrigin(config, d.id, Int32(newOrigin.x.rounded()), Int32(newOrigin.y.rounded()))
             guard err == .success else {
@@ -419,6 +451,11 @@ final class DisplayManager: ObservableObject {
                 lastError = "Could not make \(display.name) the main display."
                 return
             }
+        }
+        guard keepMirroring(in: config) else {
+            CGCancelDisplayConfiguration(config)
+            lastError = "Could not make \(display.name) the main display."
+            return
         }
 
         guard CGCompleteDisplayConfiguration(config, .forAppOnly) == .success else {

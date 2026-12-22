@@ -13,7 +13,8 @@ struct DisplaySettingsAppApp: App {
         Window("Display Settings", id: "main") {
             ContentView()
                 .environmentObject(displayManager)
-                .frame(minWidth: 700, idealWidth: 700, minHeight: 620)
+                // Short enough to fit the smallest resolutions this app can switch to; the content scrolls.
+                .frame(minWidth: 700, idealWidth: 700, minHeight: 400)
                 .onOpenURL { _ in
                     // Fired when the Finder extension launches us via displaysettings://open.
                     activateMainWindow()

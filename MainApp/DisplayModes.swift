@@ -12,6 +12,8 @@ typealias PlatformDisplayMode = AnyObject
 struct DisplayMode: Identifiable, Hashable {
     /// IOKit's kDisplayModeDefaultFlag: the mode the display reports as its native default.
     static let defaultModeFlag: UInt32 = 0x0000_0004
+    /// IOKit's kDisplayModeNativeFlag: the mode's pixels match the panel's own.
+    static let nativeModeFlag: UInt32 = 0x0200_0000
 
     let ioDisplayModeID: Int32
     let pixelWidth: Int
@@ -57,13 +59,19 @@ struct DisplayMode: Identifiable, Hashable {
 
     var isHiDPI: Bool { pixelWidth > pointWidth || pixelHeight > pointHeight }
     var isDefault: Bool { ioFlags & Self.defaultModeFlag != 0 }
+    var isNative: Bool { ioFlags & Self.nativeModeFlag != 0 }
 
     var resolutionLabel: String {
         "\(pointWidth) × \(pointHeight)" + (isHiDPI ? "  (HiDPI)" : "")
     }
 
-    var refreshRateLabel: String {
-        refreshRate > 0 ? "\(Int(refreshRate.rounded())) Hz" : "Default"
+    var refreshRateLabel: String { Self.label(forRefreshRate: refreshRate) }
+
+    /// Fractional rates keep two decimals, so 59.94 Hz and 60 Hz can be told apart.
+    static func label(forRefreshRate rate: Double) -> String {
+        guard rate > 0 else { return "Default" }
+        let isWhole = abs(rate - rate.rounded()) < 0.01
+        return isWhole ? "\(Int(rate.rounded())) Hz" : String(format: "%.2f Hz", rate)
     }
 
     static func == (lhs: DisplayMode, rhs: DisplayMode) -> Bool { lhs.id == rhs.id }
@@ -88,13 +96,14 @@ extension DisplayMode {
 }
 #endif
 
+/// One effective resolution. A size offered both in HiDPI and in low resolution gives two options.
 struct DisplayResolutionOption: Identifiable, Hashable {
     let pointWidth: Int
     let pointHeight: Int
     let isHiDPI: Bool
     let modes: [DisplayMode]
 
-    var id: String { "\(pointWidth)x\(pointHeight)" }
+    var id: String { "\(pointWidth)x\(pointHeight)" + (isHiDPI ? "@HiDPI" : "") }
     var label: String {
         "\(pointWidth) × \(pointHeight)" + (isHiDPI ? "  (HiDPI)" : "")
     }
@@ -105,9 +114,7 @@ struct DisplayRefreshRateOption: Identifiable, Hashable {
     let mode: DisplayMode
 
     var id: String { String(format: "%.3f", rate) }
-    var label: String {
-        rate > 0 ? "\(Int(rate.rounded())) Hz" : "Default"
-    }
+    var label: String { DisplayMode.label(forRefreshRate: rate) }
 }
 
 /// Pure functions that turn a display's raw mode list into the choices the UI shows.
@@ -127,18 +134,18 @@ enum DisplayModeCatalog {
             }
     }
 
-    /// Groups modes by effective (point) size, largest first.
+    /// Groups modes by effective (point) size and by HiDPI, largest first and HiDPI before
+    /// low resolution, so each option's label is true of every mode in it.
     static func resolutionOptions(for modes: [DisplayMode]) -> [DisplayResolutionOption] {
-        let groups = Dictionary(grouping: modes) { "\($0.pointWidth)x\($0.pointHeight)" }
+        let groups = Dictionary(grouping: modes) { "\($0.pointWidth)x\($0.pointHeight):\($0.isHiDPI)" }
         return groups.values.compactMap { modes in
             guard let first = modes.first else { return nil }
             return DisplayResolutionOption(
                 pointWidth: first.pointWidth,
                 pointHeight: first.pointHeight,
-                isHiDPI: modes.contains(where: \.isHiDPI),
+                isHiDPI: first.isHiDPI,
                 modes: modes.sorted {
                     if $0.refreshRate != $1.refreshRate { return $0.refreshRate > $1.refreshRate }
-                    if $0.isHiDPI != $1.isHiDPI { return $0.isHiDPI }
                     return $0.pixelWidth * $0.pixelHeight > $1.pixelWidth * $1.pixelHeight
                 }
             )
@@ -146,7 +153,8 @@ enum DisplayModeCatalog {
             let lhs = $0.pointWidth * $0.pointHeight
             let rhs = $1.pointWidth * $1.pointHeight
             if lhs != rhs { return lhs > rhs }
-            return $0.pointWidth > $1.pointWidth
+            if $0.pointWidth != $1.pointWidth { return $0.pointWidth > $1.pointWidth }
+            return $0.isHiDPI && !$1.isHiDPI
         }
     }
 
@@ -169,19 +177,33 @@ enum DisplayModeCatalog {
 
     static func currentOption(in options: [DisplayResolutionOption], current: DisplayMode?) -> DisplayResolutionOption? {
         guard let current else { return nil }
-        return options.first { $0.pointWidth == current.pointWidth && $0.pointHeight == current.pointHeight }
+        return options.first {
+            $0.pointWidth == current.pointWidth && $0.pointHeight == current.pointHeight && $0.isHiDPI == current.isHiDPI
+        }
     }
 
+    /// The display's default size, in HiDPI when that size is offered both ways.
     static func recommendedOption(in options: [DisplayResolutionOption]) -> DisplayResolutionOption? {
-        options.first { $0.modes.contains(where: \.isDefault) }
+        guard let flagged = options.first(where: { $0.modes.contains(where: \.isDefault) }) else { return nil }
+        return options.first {
+            $0.pointWidth == flagged.pointWidth && $0.pointHeight == flagged.pointHeight && $0.isHiDPI
+        } ?? flagged
     }
 
-    /// The mode to switch to for a resolution choice: HiDPI when offered, at the
-    /// refresh rate closest to the current one (the higher rate on a tie).
+    /// The panel's own pixel dimensions, whatever mode is in use. Nil when the display does not report them.
+    static func nativePixelSize(in modes: [DisplayMode]) -> (width: Int, height: Int)? {
+        modes.filter(\.isNative)
+            .max { $0.pixelWidth * $0.pixelHeight < $1.pixelWidth * $1.pixelHeight }
+            .map { ($0.pixelWidth, $0.pixelHeight) }
+    }
+
+    /// The mode to switch to for a resolution choice: the refresh rate closest to the current
+    /// one (the higher rate on a tie), or the highest rate when the current one is unknown.
     static func preferredMode(in option: DisplayResolutionOption, currentRefreshRate: Double) -> DisplayMode? {
-        let hiDPIModes = option.modes.filter(\.isHiDPI)
-        let candidates = hiDPIModes.isEmpty ? option.modes : hiDPIModes
-        return candidates.min { lhs, rhs in
+        guard currentRefreshRate > 0 else {
+            return option.modes.max { $0.refreshRate < $1.refreshRate }
+        }
+        return option.modes.min { lhs, rhs in
             let lhsDistance = abs(lhs.refreshRate - currentRefreshRate)
             let rhsDistance = abs(rhs.refreshRate - currentRefreshRate)
             if lhsDistance != rhsDistance { return lhsDistance < rhsDistance }
