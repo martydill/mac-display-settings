@@ -22,6 +22,7 @@ struct OnboardingView: View {
 
             Button("Open Extension Settings…") {
                 FinderExtensionHelper.openExtensionPreferences()
+                onDismiss()
             }
             .buttonStyle(.borderedProminent)
             .keyboardShortcut(.defaultAction)

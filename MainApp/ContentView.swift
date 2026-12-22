@@ -4,13 +4,14 @@ struct ContentView: View {
     @EnvironmentObject var manager: DisplayManager
 
     var body: some View {
-        ZStack(alignment: .bottom) {
+        ZStack(alignment: .top) {
             detailPane
             if let change = manager.pendingChange {
+                // At the top, because a new low resolution can push the window's bottom edge off the screen.
                 RevertConfirmationBar(change: change)
                     .environmentObject(manager)
-                    .padding(.bottom, 20)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .padding(.top, 12)
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .animation(.default, value: manager.pendingChange?.id)
@@ -129,7 +130,7 @@ struct ContentView: View {
             .labelsHidden()
             .frame(maxWidth: 380, alignment: .leading)
             .accessibilityLabel("Display scale and effective resolution")
-            .disabled(manager.hasPendingChange || (display.isMirrored && !display.isMain))
+            .disabled(manager.hasPendingChange || display.isMirrored)
         }
     }
 
@@ -163,7 +164,7 @@ struct ContentView: View {
             .labelsHidden()
             .frame(maxWidth: 240, alignment: .leading)
             .accessibilityLabel("Refresh rate")
-            .disabled(manager.hasPendingChange || (display.isMirrored && !display.isMain))
+            .disabled(manager.hasPendingChange || display.isMirrored)
         }
     }
 
@@ -185,10 +186,13 @@ struct ContentView: View {
             Text("Display mode").font(.headline)
             Picker("", selection: Binding(
                 get: { manager.multiDisplayMode },
-                set: { manager.setMultiDisplayMode($0) }
+                set: { if let mode = $0 { manager.setMultiDisplayMode(mode) } }
             )) {
+                if manager.multiDisplayMode == nil {
+                    Text("Some displays duplicated").tag(DisplayManager.MultiDisplayMode?.none)
+                }
                 ForEach(DisplayManager.MultiDisplayMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
+                    Text(mode.rawValue).tag(Optional(mode))
                 }
             }
             .labelsHidden()
@@ -231,10 +235,11 @@ private struct RevertConfirmationBar: View {
         HStack(spacing: 16) {
             Text("\(change.prompt) Reverting in \(change.secondsRemaining)s.")
                 .font(.callout)
+            // Return deliberately does nothing: pressed blindly on an unreadable screen, it must not save the change.
             Button("Revert") { manager.revertPendingChange() }
+                .keyboardShortcut(.cancelAction)
                 .accessibilityHint("Undoes the change immediately")
             Button("Keep Changes") { manager.confirmPendingChange() }
-                .keyboardShortcut(.defaultAction)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
